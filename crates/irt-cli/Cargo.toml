@@ -1,0 +1,17 @@
+[package]
+name = "irt-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/deluair/irt-rs"
+
+[dependencies]
+irt-core = {path = "../irt-core"}
+
+[[bin]]
+name = "irt"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"
