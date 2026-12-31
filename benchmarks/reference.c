@@ -1,87 +1,133 @@
+// Complete Rasch marginal ML, same sufficient statistics and EM as Rust.
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <time.h>
 
+enum { K = 6, Q = 48, N = 253680 };
 static double seconds(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-static double read_number(void) {
-    double x;
-    if (scanf("%lf", &x) != 1) exit(2);
-    return x;
-}
-
-static double estimate(int k, int q, const unsigned char *row,
-                       const double *p, const double *theta,
-                       int patterns) {
-    int index = 0;
-    for (int i = 0; i < k; ++i) index = 2*index+row[i];
-    if (index >= patterns) exit(2);
-    const double *prob = p+index*q;
-    double s[4] = {0}, m[4] = {0};
-    int j = 0;
-    for (; j+3 < q; j += 4) {
-        for (int h = 0; h < 4; ++h) {
-            double v = prob[j+h];
-            s[h] += v;
-            m[h] += v * theta[j+h];
+static void invert(double a[K][K]) {
+    for (int j=0; j<K; j++) {
+        double pivot=a[j][j];
+        if (!(pivot>0)) exit(2);
+        for (int i=0; i<K; i++) if (i!=j) {
+            double f=a[i][j]/pivot;
+            for (int l=0; l<K; l++) if (l!=j) a[i][l]-=f*a[j][l];
         }
+        for (int i=0; i<K; i++) if (i!=j) {
+            a[i][j]/=-pivot;
+            a[j][i]/=pivot;
+        }
+        a[j][j]=1/pivot;
     }
-    double den = s[0]+s[1]+s[2]+s[3], num = m[0]+m[1]+m[2]+m[3];
-    for (; j < q; ++j) {
-        den += prob[j];
-        num += prob[j]*theta[j];
-    }
-    return num/den;
 }
 
 int main(void) {
-    int n = read_number(), k = read_number(), q = read_number(), reps = read_number();
-    if (n != 1000 || k != 5 || q < 2 || q > 100) return 2;
-    double b[k], theta[q], w[q], table[32*q], p[2*k*q];
-    unsigned char x[n*k];
-    for (int i = 0; i < k; ++i) b[i] = read_number();
-    for (int i = 0; i < n*k; ++i) {
-        double v = read_number();
-        if (v != 0 && v != 1) return 2;
-        x[i] = v;
+    static unsigned char x[N][K];
+    static double out[N];
+    double t[Q], logw[Q];
+    FILE *file=fopen("target/indicators.csv","r");
+    char line[256];
+    if (!file || !fgets(line,sizeof line,file)) return 2;
+    for (int i=0; i<N; i++) {
+        if (!fgets(line,sizeof line,file)) return 2;
+        for (int j=0; j<K; j++) x[i][j]=line[2*j]-'0';
     }
-    for (int j = 0; j < q; ++j) {
-        theta[j] = read_number();
-        w[j] = read_number();
-        for (int i = 0; i < k; ++i) {
-            double z = theta[j] - b[i];
-            p[(2*i)*q+j] = 1/(1+exp(z));
-            p[(2*i+1)*q+j] = 1/(1+exp(-z));
+    if (fgets(line,sizeof line,file)) return 2;
+    fclose(file);
+    file=fopen("target/grid.txt","r");
+    for (int q=0; q<Q; q++)
+        if (!file || fscanf(file,"%lf%lf",&t[q],&logw[q])!=2) return 2;
+    fclose(file);
+    double start=seconds();
+    unsigned short *raw=malloc(N*sizeof(*raw));
+    size_t totals[K]={0}, hist[K+1]={0};
+    unsigned bad=0;
+    if (!raw) return 2;
+    for (int i=0; i<N; i++) {
+        size_t s=0;
+        for (int j=0; j<K; j++) {
+            bad|=x[i][j];
+            totals[j]+=x[i][j];
+            s+=x[i][j];
+        }
+        raw[i]=s;
+    }
+    if (bad>1) return 2;
+    for (int i=0; i<N; i++) hist[raw[i]]++;
+    double b[K]={0}, post[K+1][Q], change=INFINITY;
+    double neg[Q];
+    for (int q=0; q<Q; q++) neg[q]=exp(-t[q]);
+    for (int iter=0; ;iter++) {
+        double counts[Q]={0};
+        for (int q=0; q<Q; q++) {
+            double base=logw[q];
+            for (int j=0; j<K; j++) {
+                double z=t[q]-b[j];
+                base-=fmax(z,0)+log1p(exp(-fabs(z)));
+            }
+            for (int s=0; s<=K; s++) post[s][q]=base+s*t[q];
+        }
+        for (int s=0; s<=K; s++) {
+            double top=-INFINITY, sum=0;
+            for (int q=0; q<Q; q++) top=fmax(top,post[s][q]);
+            for (int q=0; q<Q; q++) sum+=(post[s][q]=exp(post[s][q]-top));
+            for (int q=0; q<Q; q++) counts[q]+=hist[s]*(post[s][q]/=sum);
+        }
+        if (change<=1e-12) break;
+        if (iter==500) return 2;
+        change=0;
+        for (int j=0; j<K; j++) {
+            double old=b[j];
+            for (int it=0; it<50; it++) {
+                double g=-(double)totals[j], h=0, odds=exp(b[j]);
+                for (int q=0; q<Q; q++) {
+                    double p=1/(1+odds*neg[q]);
+                    g+=counts[q]*p;
+                    h+=counts[q]*p*(1-p);
+                }
+                double d=fmax(-2,fmin(2,g/h));
+                b[j]+=d;
+                if (fabs(d)<1e-13) break;
+            }
+            change=fmax(change,fabs(old-b[j]));
         }
     }
-    for (int r = 0; r < 32; ++r)
-        for (int j = 0; j < q; ++j) {
-            double prob = w[j];
-            for (int i = k-1; i >= 0; --i)
-                prob *= p[(2*i + ((r >> (k-1-i)) & 1))*q+j];
-            table[r*q+j] = prob;
+    double eap[K+1]={0}, info[K][K]={{0}};
+    for (int s=0; s<=K; s++) {
+        double m[K]={0};
+        for (int q=0; q<Q; q++) {
+            double p[K], w=post[s][q];
+            eap[s]+=w*t[q];
+            for (int j=0; j<K; j++) {
+                p[j]=1/(1+exp(b[j]-t[q]));
+                m[j]+=w*p[j];
+                info[j][j]+=hist[s]*w*p[j]*(1-p[j]);
+            }
+            for (int j=0; j<K; j++) for (int l=0; l<K; l++)
+                info[j][l]-=hist[s]*w*p[j]*p[l];
         }
-    double out[n];
-    for (int run = 0; run < 10; ++run) {
-        double start = seconds();
-        for (int r = 0; r < reps; ++r) {
-            for (int i = 0; i < n; ++i)
-                out[i] = estimate(k, q, x+i*k, table, theta, 32);
-            __asm__ volatile("" : : "r"(out) : "memory");
-        }
-        double elapsed = seconds()-start, sum = 0;
-        long long fixed = 0;
-        for (int i = 0; i < n; ++i) {
-            sum += out[i]*out[i];
-            fixed += llround(out[i]*out[i]*1e9);
-        }
-        printf("%.12g %.17g %lld\n", elapsed, sum, fixed);
+        for (int j=0; j<K; j++) for (int l=0; l<K; l++)
+            info[j][l]+=hist[s]*m[j]*m[l];
     }
+    invert(info);
+    for (int i=0; i<N; i++) out[i]=eap[raw[i]];
+    __asm__ volatile("" : : "r"(out) : "memory");
+    free(raw);
+    double elapsed=seconds()-start;
+    for (int i=0; i<N; i++) {
+        int s=0;
+        for (int j=0;j<K;j++) s+=x[i][j];
+        if (out[i]!=eap[s]) return 2;
+    }
+    printf("%.17g\n",elapsed);
+    for (int j=0; j<K; j++) printf("%.17g\n",b[j]);
+    for (int j=0; j<K; j++) printf("%.17g\n",sqrt(info[j][j]));
+    for (int s=0; s<=K; s++) printf("%.17g\n",eap[s]);
 }

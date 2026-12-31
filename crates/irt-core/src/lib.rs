@@ -1,5 +1,9 @@
 //! Logistic scale IRT with a standard normal latent distribution.
 mod fit;
+mod inference;
+pub use inference::*;
+mod rasch;
+pub use rasch::*;
 mod score;
 mod stats;
 pub use fit::*;
@@ -128,6 +132,43 @@ impl Item {
             }
         }
         r
+    }
+    // Preserve log likelihood when a category mass underflows in the tails.
+    fn log_probability(&self, t: &[f64], r: &Curve, j: usize) -> f64 {
+        if r.p[j] >= f64::MIN_POSITIVE {
+            return r.p[j].ln();
+        }
+        let z = dot(&self.a, t);
+        let log_sigmoid = |x: f64| x.min(0.) - (-x.abs()).exp().ln_1p();
+        match self.model {
+            Rasch | Two | Three if j == 0 => (-self.c).ln_1p() + log_sigmoid(self.steps[0] - z),
+            Rasch | Two | Three => {
+                let a = self.c.ln();
+                let b = (-self.c).ln_1p() + log_sigmoid(z - self.steps[0]);
+                a.max(b) + (-(a - b).abs()).exp().ln_1p()
+            }
+            Grm if j == 0 => log_sigmoid(self.steps[0] - z),
+            Grm if j == self.steps.len() => log_sigmoid(z - self.steps[j - 1]),
+            Grm => {
+                log_sigmoid(z - self.steps[j - 1])
+                    + log_sigmoid(self.steps[j] - z)
+                    + (-(self.steps[j - 1] - self.steps[j]).exp_m1()).ln()
+            }
+            Gpcm => {
+                let mut logits = [0.; K];
+                let mut top = 0f64;
+                for (i, b) in self.steps.iter().enumerate() {
+                    logits[i + 1] = logits[i] + z - b;
+                    top = top.max(logits[i + 1]);
+                }
+                (logits[j] - top)
+                    - logits[..self.categories()]
+                        .iter()
+                        .map(|x| (x - top).exp())
+                        .sum::<f64>()
+                        .ln()
+            }
+        }
     }
     pub fn probabilities(&self, t: &[f64]) -> Result<Vec<f64>> {
         self.validate(t.len())?;

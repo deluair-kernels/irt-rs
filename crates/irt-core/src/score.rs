@@ -94,7 +94,7 @@ impl<'a> Posterior<'a> {
             for (j, t) in grid.nodes.iter().enumerate() {
                 let r = b.curve(t);
                 for k in 0..b.categories() {
-                    logs[(offset[i] + k) * n + j] = r.p[k].ln()
+                    logs[(offset[i] + k) * n + j] = b.log_probability(t, &r, k)
                 }
             }
         }
@@ -150,6 +150,23 @@ impl<'a> Posterior<'a> {
         }
         Ok(ll)
     }
+    /// Posterior mean and row-major covariance, including missing responses.
+    pub fn moments(&mut self, x: &[u8], mean: &mut [f64], cov: &mut [f64]) -> Result<f64> {
+        let d = self.grid.d;
+        if cov.len() != d * d {
+            return Err("wrong covariance size");
+        }
+        let ll = self.eap(x, mean)?;
+        cov.fill(0.);
+        let mut delta = [0.; D];
+        for (node, &w) in self.grid.nodes.iter().zip(&self.work) {
+            for i in 0..d {
+                delta[i] = node[i] - mean[i]
+            }
+            outer(cov, &delta[..d], w)
+        }
+        Ok(ll)
+    }
     pub(crate) fn weights(&self) -> &[f64] {
         &self.work
     }
@@ -200,7 +217,7 @@ pub(crate) fn joint(bank: &[Item], x: &[u8], t: &[f64], prior: bool) -> f64 {
     let mut ll = if prior { -0.5 * dot(t, t) } else { 0. };
     for (b, &v) in bank.iter().zip(x) {
         if v != NA {
-            ll += b.curve(t).p[v as usize].ln()
+            ll += b.log_probability(t, &b.curve(t), v as usize)
         }
     }
     ll
@@ -312,6 +329,7 @@ pub struct ScalarEap<'a> {
     post: Posterior<'a>,
     blocks: Vec<(usize, Vec<f64>)>,
     binary: bool,
+    by_total: Option<Vec<f64>>,
     theta: Vec<f64>,
 }
 impl<'a> ScalarEap<'a> {
@@ -352,6 +370,10 @@ impl<'a> ScalarEap<'a> {
         Ok(Self {
             post,
             blocks,
+            by_total: (bank.len() <= 512 && bank.iter().all(|b| b.model == Rasch && b.a[0] == 1.))
+                .then(|| {
+                    rasch::score_table(grid, &bank.iter().map(|b| b.steps[0]).collect::<Vec<_>>())
+                }),
             binary: bank.iter().all(|b| b.categories() == 2),
             theta,
         })
@@ -361,6 +383,22 @@ impl<'a> ScalarEap<'a> {
         let k = self.post.offset.len() - 1;
         if out.len().checked_mul(k) != Some(x.len()) {
             return Err("wrong output length");
+        }
+        if let Some(table) = &self.by_total {
+            for (row, v) in x.chunks_exact(k).zip(out) {
+                let mut sum = 0usize;
+                let mut check = 0;
+                for &r in row {
+                    sum += r as usize;
+                    check |= r;
+                }
+                if check > 1 {
+                    self.post.eap(row, std::slice::from_mut(v))?;
+                } else {
+                    *v = table[sum];
+                }
+            }
+            return Ok(());
         }
         if self.binary && self.blocks.len() == 1 {
             match self.theta.len() {

@@ -1,38 +1,30 @@
-use irt_core::*;
-use std::{
-    hint::black_box,
-    io::{self, Read},
-    time::Instant,
-};
+use irt_core::{Grid, rasch_fit};
+use std::{hint::black_box, time::Instant};
 fn main() {
-    let mut input = String::new();
-    io::stdin().read_to_string(&mut input).unwrap();
-    let mut tokens = input.split_whitespace();
-    let mut next = || tokens.next().unwrap().parse::<f64>().unwrap();
-    let n = next() as usize;
-    let k = next() as usize;
-    let q = next() as usize;
-    let repeats = next() as usize;
-    let bank: Vec<_> = (0..k)
-        .map(|_| Item {
-            model: Model::Rasch,
-            a: vec![1.],
-            steps: vec![next()],
-            c: 0.,
-        })
-        .collect();
-    let x: Vec<_> = (0..n * k).map(|_| next() as u8).collect();
-    let grid = Grid::new(1, q).unwrap();
-    let mut post = ScalarEap::new(&bank, &grid).unwrap();
-    let mut out = vec![0.; n];
-    for _ in 0..10 {
-        let start = Instant::now();
-        for _ in 0..repeats {
-            post.batch(black_box(&x), black_box(&mut out)).unwrap();
-        }
-        let elapsed = start.elapsed().as_secs_f64();
-        let sum: f64 = out.iter().map(|v| v * v).sum();
-        let fixed: i64 = out.iter().map(|v| (v * v * 1e9).round() as i64).sum();
-        println!("{elapsed} {sum:.17} {fixed}")
+    let x = irt_cli::responses(
+        "target/indicators.csv",
+        6,
+        Some("HighBP,HighChol,Stroke,HeartDiseaseorAttack,DiffWalk,Diabetes_binary"),
+    )
+    .unwrap();
+    let grid = Grid::new(1, 48).unwrap();
+    let mut scores = vec![0.; x.len() / 6];
+    let start = Instant::now();
+    let fit = rasch_fit(&x, 6, &grid, 500, 1e-12, &mut scores).unwrap();
+    black_box(&scores);
+    let elapsed = start.elapsed().as_secs_f64();
+    assert!(fit.report.converged);
+    for (row, &score) in x.as_chunks::<6>().0.iter().zip(&scores) {
+        assert_eq!(score, fit.eap[row.iter().sum::<u8>() as usize]);
+    }
+    println!("{elapsed}");
+    for v in fit.steps {
+        println!("{v}")
+    }
+    for i in 0..6 {
+        println!("{}", fit.covariance[i * 7].sqrt())
+    }
+    for v in fit.eap {
+        println!("{v}")
     }
 }

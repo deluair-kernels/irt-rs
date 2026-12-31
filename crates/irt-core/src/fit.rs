@@ -119,17 +119,16 @@ impl Block {
         }
         ll
     }
-    fn direction(&mut self) -> Result<Vec<f64>> {
+    fn direction(&mut self) -> Result<[f64; N]> {
         let n = self.g.len();
         for i in 0..n {
             self.h[i * n + i] += 1e-7
         }
         invert(&mut self.h, n)?;
-        let mut step: Vec<_> = self
-            .h
-            .chunks_exact(n)
-            .map(|row| dot(row, &self.g))
-            .collect();
+        let mut step = [0.; N];
+        for (dst, row) in step.iter_mut().zip(self.h.chunks_exact(n)) {
+            *dst = dot(row, &self.g);
+        }
         let scale = step.iter().map(|x| x.abs()).fold(1., f64::max);
         for x in &mut step {
             *x /= scale
@@ -145,12 +144,23 @@ pub struct EmReport {
 }
 fn check(bank: &[Item], x: &[u8], iters: usize) -> Result<usize> {
     let d = validate(bank, x)?;
-    if iters == 0
-        || bank.iter().enumerate().any(|(i, b)| {
-            dot(&b.a, &b.a) == 0. || !x.iter().skip(i).step_by(bank.len()).any(|&v| v != NA)
-        })
-    {
-        return Err("need iterations, nonzero slopes and observations for each item");
+    if iters == 0 {
+        return Err("positive iteration limit required");
+    }
+    for (i, b) in bank.iter().enumerate() {
+        if dot(&b.a, &b.a) == 0. {
+            return Err("need nonzero slopes");
+        }
+        let mut observed = x
+            .iter()
+            .skip(i)
+            .step_by(bank.len())
+            .copied()
+            .filter(|&v| v != NA);
+        let first = observed.next().ok_or("unobserved item")?;
+        if observed.all(|v| v == first) {
+            return Err("constant item has no finite calibration");
+        }
     }
     Ok(d)
 }
@@ -213,6 +223,9 @@ pub fn em(bank: &mut [Item], x: &[u8], grid: &Grid, iters: usize, tol: f64) -> R
                     .zip(c.chunks_exact(k))
                     .map(|(t, u)| block.add(b, t, u))
                     .sum();
+                if !old.is_finite() {
+                    return Err("degenerate EM likelihood");
+                }
                 let step = block.direction()?;
                 if dot(&step, &step) < 1e-16 {
                     break;
@@ -249,9 +262,9 @@ pub fn em(bank: &mut [Item], x: &[u8], grid: &Grid, iters: usize, tol: f64) -> R
     unreachable!()
 }
 
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 impl Rng {
-    fn uniform(&mut self) -> f64 {
+    pub(crate) fn uniform(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);

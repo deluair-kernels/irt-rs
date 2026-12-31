@@ -1,58 +1,23 @@
-"""Independent LSAT calibration, scoring and timed scalar EAP checks."""
+"""Independent LSAT calibration, scoring and empirical parity checks."""
 
 import json
-import platform
 import statistics
 import subprocess
 import tempfile
-import time
-from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
-import scipy
+from run import NAMES, RESULT, measure, prepare, sha, table
 from scipy.optimize import brentq, minimize
 from scipy.special import expit, roots_hermitenorm
 
 # ltm Section VI, Item 1 is the most significant bit.
-counts = [
-    3,
-    6,
-    2,
-    11,
-    1,
-    1,
-    3,
-    4,
-    1,
-    8,
-    0,
-    16,
-    0,
-    3,
-    2,
-    15,
-    10,
-    29,
-    14,
-    81,
-    3,
-    28,
-    15,
-    80,
-    16,
-    56,
-    21,
-    173,
-    11,
-    61,
-    28,
-    298,
-]
+x = np.loadtxt("data/lsat.csv", delimiter=",", skiprows=1, dtype=int)
+counts = np.bincount(x @ (1 << np.arange(4, -1, -1)), minlength=32)
 patterns = (np.arange(32)[:, None] >> np.arange(4, -1, -1)) & 1
-x = np.repeat(patterns, counts, axis=0)
+assert x.shape == (1000, 5)
 np.testing.assert_array_equal(x.sum(0), [924, 709, 553, 763, 870])
-q, repeats = 64, 1000
+q = 64
 theta, w = roots_hermitenorm(q)
 w /= w.sum()
 
@@ -171,6 +136,86 @@ with tempfile.TemporaryDirectory() as tmp:
         observed, [num / den, max(0, abs(delta) - 0.5) ** 2 / var], atol=1e-11, rtol=0
     )
 
+    # Validate robust DIF covariance in observation space, including the
+    # cluster hat matrix (the library uses a four-dimensional identity).
+    def inference(*args):
+        return json.loads(run("target/release/irt", "dif", "logistic", rows, *args))
+
+    model = inference("model")
+    prob = expit(design @ model["coefficients"])
+    score = design * (y - prob)[:, None]
+    np.testing.assert_allclose(score.sum(0), 0, atol=1e-7)
+    rootw = np.sqrt(prob * (1 - prob))
+    a = design * rootw[:, None]
+    bread = np.linalg.inv(a.T @ a)
+    leverage = (a @ bread * a).sum(1)
+
+    def compare(method, cov, *args):
+        got = inference(method, *args)
+        np.testing.assert_allclose(got["covariance"], cov.ravel(), atol=1e-10, rtol=0)
+        np.testing.assert_allclose(
+            got["se"], np.sqrt(cov.diagonal()), atol=1e-10, rtol=0
+        )
+
+    compare("model", bread)
+    for j, scale in enumerate(
+        [
+            np.ones(len(y)),
+            np.full(len(y), len(y) / (len(y) - 4)),
+            1 / (1 - leverage),
+            1 / (1 - leverage) ** 2,
+        ]
+    ):
+        compare(f"hc{j}", bread @ score.T @ (score * scale[:, None]) @ bread)
+    lag = score.T @ score
+    for l in [1, 2]:
+        temp = score[l:].T @ score[:-l]
+        lag += (1 - l / 3) * (temp + temp.T)
+    compare("hac", bread @ lag @ bread, "2")
+    boot = inference("bootstrap", "30")
+    assert np.all(np.array(boot["se"]) > 0) and boot == inference("bootstrap", "30")
+    # Row blocks exercise cluster algebra only.
+    ids = np.arange(len(y)) // 20
+    np.savetxt(rows, np.c_[y, group, z, ids], fmt="%d", delimiter=",")
+    g = len(np.unique(ids))
+    for j, scale in enumerate(
+        [g / (g - 1) * (len(y) - 1) / (len(y) - 4), 1, (g - 1) / g], 1
+    ):
+        sums = []
+        for h in np.unique(ids):
+            sel = ids == h
+            block = a[sel]
+            ev, u = np.linalg.eigh(np.eye(len(block)) - block @ bread @ block.T)
+            adj = (u * ev ** (-(j - 1) / 2)) @ u.T
+            sums.append(block.T @ adj @ ((y - prob) / rootw)[sel])
+        sums = np.array(sums)
+        compare(f"crv{j}", scale * bread @ sums.T @ sums @ bread)
+
+    # Explicitly fail on a rank-deficient design.
+    np.savetxt(rows, np.c_[y, group, group], fmt="%d", delimiter=",")
+    result = subprocess.run(
+        ["target/release/irt", "dif", "logistic", rows],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode and "rank deficient" in result.stderr
+
+    # Compare CSV and JSON omissions on observed LSAT responses.
+    sample = x[::97].astype(object)
+    sample[:, 0] = None
+    js = Path(tmp) / "rows.json"
+    js.write_text(json.dumps(sample.tolist()))
+    rows.write_text(
+        "".join(
+            ",".join([token, *map(str, row[1:])]) + "\n"
+            for row, token in zip(sample, ["", "NaN", "NA", "."] * 3)
+        )
+    )
+    assert run("target/release/irt", "eap", bank, rows) == run(
+        "target/release/irt", "eap", bank, js
+    )
+
     # Recode pairs as ordered sums for a numerical two-factor check only.
     mixed = np.column_stack((x[:, :2].sum(1), x[:, 2:4].sum(1), x[:, 4]))
     np.savetxt(rows, mixed, fmt="%d", delimiter=",")
@@ -226,78 +271,95 @@ with tempfile.TemporaryDirectory() as tmp:
         rtol=0,
     )
 
-payload = (
-    f"1000 5 {q} {repeats}\n"
-    + " ".join(map(str, b))
-    + "\n"
-    + " ".join(map(str, x.ravel()))
-)
-grid = "\n" + "\n".join(f"{t} {v}" for t, v in zip(theta, w))
+
+result = json.loads(RESULT.read_text())
+for name, h in result["sha256"].items():
+    assert sha(Path("data") / name) == h and h in Path("data/MANIFEST.md").read_text()
+assert result["runs"] >= 7
+for engine in result["engines"].values():
+    for mode in ("compute", "wall"):
+        times = engine[mode + "_s"]
+        assert len(times) == result["runs"] and min(times) > 0
+        med = statistics.median(times)
+        assert med == engine["median_" + mode + "_s"]
+        assert (
+            engine[mode + "_ratio"]
+            == med / result["engines"]["Rust"]["median_" + mode + "_s"]
+        )
+    assert max(engine["max_abs_vs_rust"]) <= 1e-10
+
+x = prepare()
+assert x.sum(0).tolist() == result["positives"]
+assert np.bincount(x.sum(1)).tolist() == result["histogram"]
+assert sha(Path("target/indicators.csv")) == result["uncompressed_sha256"]
+expected = np.r_[result["steps"], result["se"], result["eap"]]
+for exe in ["target/release/kernel", "target/reference"]:
+    _, _, got = measure(exe, [exe])
+    np.testing.assert_allclose(got, expected, rtol=0, atol=1e-10)
 
 
-def timed(path, data):
-    return [
-        list(map(float, line.split())) for line in run(path, data=data).splitlines()
-    ][1:]
-
-
-runs = {
-    "rust": timed("target/release/kernel", payload),
-    "clang": timed("target/reference", payload + grid),
-}
-table = np.prod(np.where(patterns[:, :, None], p, expit(b[:, None] - theta)), axis=1)
-table *= w
-bits = 1 << np.arange(4, -1, -1)
-work = np.empty((len(x), q))
-
-
-def kernel():
-    for _ in range(repeats):
-        index = x @ bits
-        np.take(table, index, axis=0, out=work, mode="clip")
-        scores = (work @ theta) / work.sum(axis=1)
-    return scores
-
-
-kernel()
-runs["numpy"] = []
-for _ in range(9):
-    start = time.perf_counter()
-    scores = kernel()
-    elapsed = time.perf_counter() - start
-    runs["numpy"].append(
-        [elapsed, float(scores @ scores), int(np.rint(scores**2 * 1e9).sum())]
+def check_rasch(path, names):
+    n = len(names)
+    values = np.genfromtxt(
+        path, delimiter=",", names=True, deletechars="", replace_space=" "
     )
-expected = float(eap @ eap)
-fixed = int(np.rint(eap**2 * 1e9).sum())
-for values in runs.values():
-    assert len(values) == 9
-    np.testing.assert_allclose([v for _, v, _ in values], expected, atol=1e-10, rtol=0)
-    assert all(v == fixed for _, _, v in values)
-med = {k: statistics.median(t for t, _, _ in values) for k, values in runs.items()}
-result = {
-    "utc": datetime.now(UTC).isoformat(),
-    "platform": platform.platform(),
-    "cpu": run("sysctl", "-n", "machdep.cpu.brand_string")
-    if platform.system() == "Darwin"
-    else platform.processor() or platform.machine(),
-    "rust": run("rustc", "-V"),
-    "clang": run("clang", "--version").splitlines()[0],
-    "python": platform.python_version(),
-    "numpy": np.__version__,
-    "scipy": scipy.__version__,
-    "rows": len(x),
-    "items": 5,
-    "nodes": q,
-    "repeats": repeats,
-    "warmups": 1,
-    "runs": 9,
-    "steps": b.tolist(),
-    "checksum_sum_rounded_squared_eap_x1e9": fixed,
-    "raw_checksums": {k: v[0][1] for k, v in runs.items()},
-    "seconds": {k: [t for t, _, _ in v] for k, v in runs.items()},
-    "median_seconds": med,
-    "speedup": {k: v / med["rust"] for k, v in med.items()},
-}
-Path("benchmarks/results.json").write_text(json.dumps(result, indent=2) + "\n")
-print(med, result["speedup"], result["raw_checksums"])
+    data = np.stack([values[name] for name in names], axis=1).astype(int)
+    fit = json.loads(
+        run(
+            "target/release/irt",
+            "rasch",
+            str(n),
+            path,
+            "48",
+            "--columns",
+            ",".join(names),
+        )
+    )
+    b = np.array(fit["steps"])
+    patterns, freq = np.unique(data, axis=0, return_counts=True)
+    t, w = roots_hermitenorm(48)
+    p = expit(t[:, None] - b)
+    likelihood = (
+        np.exp(patterns @ np.log(p.T) + (1 - patterns) @ np.log1p(-p.T)) * w / w.sum()
+    )
+    mass = likelihood.sum(1)
+    post = likelihood / mass[:, None]
+    np.testing.assert_allclose(
+        freq @ np.log(mass), fit["log_likelihood"], atol=1e-8, rtol=0
+    )
+    np.testing.assert_allclose(freq @ (post @ p - patterns) / freq.sum(), 0, atol=1e-11)
+    mean = post @ t
+    sd = np.sqrt(post @ (t * t) - mean**2)
+    for key, ref in [("eap_by_total", mean), ("sd_by_total", sd)]:
+        np.testing.assert_allclose(
+            np.array(fit[key])[patterns.sum(1)], ref, atol=1e-10, rtol=0
+        )
+
+    # Central differences of the marginal score provide an independent Hessian.
+    def grad(b):
+        p = expit(t[:, None] - b)
+        prob = np.exp(patterns @ np.log(p.T) + (1 - patterns) @ np.log1p(-p.T)) * w
+        return freq @ ((prob / prob.sum(1)[:, None]) @ p - patterns)
+
+    eps = 1e-5
+    h = np.stack([(grad(b - d) - grad(b + d)) / (2 * eps) for d in eps * np.eye(n)])
+    np.testing.assert_allclose(
+        np.linalg.inv(h).ravel(), fit["covariance"], rtol=0, atol=1e-10
+    )
+    readme = Path("README.md").read_text()
+    se = np.sqrt(np.diag(np.linalg.inv(h)))
+    for name, total, step, error in zip(names, data.sum(0), b, se):
+        assert (
+            f"| {name} | {total:,} | {total / len(data):.2%} | {step:.5f} | {error:.5f} |"
+            in readme
+        )
+    print(path, "rows", len(data), "totals", data.sum(0), "steps", b)
+    return fit
+
+
+check_rasch("data/lsat.csv", [f"Item {i}" for i in range(1, 6)])
+check_rasch("data/sipp1991_401k.csv", ["db", "p401", "pira", "hown"])
+fit = check_rasch("data/indicators.csv.gz", NAMES)
+np.testing.assert_allclose(fit["steps"], result["steps"], rtol=0, atol=1e-10)
+assert table(result) in Path("README.md").read_text()
+print("External numerical and empirical checks passed")

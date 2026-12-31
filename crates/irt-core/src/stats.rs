@@ -85,6 +85,27 @@ pub struct LogisticDif {
 }
 pub fn logistic_dif(y: &[u8], group: &[u8], matching: &[f64]) -> Result<LogisticDif> {
     groups(y, group, matching.len())?;
+    if matching.iter().any(|v| !v.is_finite()) || y.len() < 4 {
+        return Err("invalid matching scores or sample size");
+    }
+    let center = matching.iter().sum::<f64>() / y.len() as f64;
+    let scale = matching
+        .iter()
+        .map(|z| (z - center).abs())
+        .fold(0., f64::max);
+    if scale == 0. || !scale.is_finite() {
+        return Err("constant or invalid matching score");
+    }
+    let standardized: Vec<_> = matching.iter().map(|z| (z - center) / scale).collect();
+    let matching = &standardized;
+    let design = nalgebra::DMatrix::from_fn(y.len(), 4, |i, j| {
+        let h = group[i] as f64;
+        [1., matching[i], h, h * matching[i]][j]
+    });
+    let singular = design.svd(false, false).singular_values;
+    if singular.min() <= singular.max() * 1e-10 {
+        return Err("rank deficient DIF design");
+    }
     let mut beta = [0.; 4];
     let mut ll = [0.; 3];
     for n in 2..=4 {
@@ -126,6 +147,10 @@ pub fn logistic_dif(y: &[u8], group: &[u8], matching: &[f64]) -> Result<Logistic
         statistic: (2. * (ll[j] - ll[i])).max(0.),
         df: j - i,
     };
+    for i in [1, 3] {
+        beta[i] /= scale;
+        beta[i - 1] -= center * beta[i];
+    }
     Ok(LogisticDif {
         uniform: test(0, 1),
         interaction: test(1, 2),
